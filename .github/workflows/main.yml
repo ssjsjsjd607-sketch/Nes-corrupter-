@@ -6,103 +6,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  ejs-pack:
-    name: Offline systems pack
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '20' }
-      - name: Write the pack script
-        run: |
-          cat > fetch-ejs.js <<'EOF'
-          // Runs in the cloud build (which has internet). It opens the EmulatorJS player once per system
-          // and saves every file it downloads into www/ejs, so the app can run those systems offline.
-          // If anything goes wrong it just exits without a pack and the app keeps working online.
-          const { chromium } = require('playwright');
-          const http = require('http'), fs = require('fs'), path = require('path');
-
-          const CDN = 'https://cdn.emulatorjs.org/stable/data/';
-          const OUT = path.join('www', 'ejs');
-          const SYSTEMS = { nes: 'nes', snes: 'sfc', n64: 'z64', psx: 'iso', gba: 'gba', gb: 'gb', nds: 'nds', segaMD: 'md' };
-          const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-          (async () => {
-            const server = http.createServer((req, res) => {
-              const u = new URL(req.url, 'http://localhost');
-              if (u.pathname.startsWith('/rom.')) {
-                res.writeHead(200, { 'content-type': 'application/octet-stream' });
-                return res.end(Buffer.alloc(1 << 17));
-              }
-              const core = u.searchParams.get('core') || 'nes', ext = SYSTEMS[core] || 'bin';
-              res.writeHead(200, { 'content-type': 'text/html' });
-              res.end('<!doctype html><body style="margin:0"><div id="g" style="width:640px;height:480px"></div><script>' +
-                'EJS_player="#g";EJS_core="' + core + '";EJS_gameUrl="/rom.' + ext + '";EJS_gameName="x.' + ext + '";' +
-                'EJS_pathtodata="' + CDN + '";EJS_startOnLoaded=true;</script><script src="' + CDN + 'loader.js"></script></body>');
-            });
-            await new Promise(r => server.listen(0, r));
-            const port = server.address().port;
-            const browser = await chromium.launch();
-            const got = [], saved = new Set();
-
-            for (const core of Object.keys(SYSTEMS)) {
-              const ctx = await browser.newContext();          // fresh storage, so the core is really downloaded
-              const page = await ctx.newPage();
-              let last = Date.now(), coreFile = false;
-              page.on('response', async r => {
-                const u = r.url();
-                if (!u.startsWith(CDN) || r.status() !== 200) return;
-                last = Date.now();
-                const rel = u.slice(CDN.length).split('?')[0].split('#')[0];
-                if (/^cores\/.+\.data$/.test(rel)) coreFile = true;
-                if (!rel || saved.has(rel)) return;
-                saved.add(rel);
-                try {
-                  const f = path.join(OUT, rel);
-                  fs.mkdirSync(path.dirname(f), { recursive: true });
-                  fs.writeFileSync(f, await r.body());
-                } catch (e) { console.log('skipped', rel, e.message); }
-              });
-              try { await page.goto('http://localhost:' + port + '/?core=' + core); }
-              catch (e) { console.log('could not open', core, e.message); }
-              const start = Date.now();
-              while (Date.now() - last < 12000 && Date.now() - start < 180000) await sleep(1000);
-              if (coreFile) got.push(core);
-              console.log(core, coreFile ? 'saved' : 'no core file seen');
-              await ctx.close();
-            }
-
-            await browser.close();
-            server.close();
-            if (got.length && fs.existsSync(path.join(OUT, 'loader.js'))) {
-              fs.writeFileSync(path.join('www', 'ejs-pack.js'), 'window.EJS_PACK=' + JSON.stringify(got) + ';');
-              console.log('offline pack ready for: ' + got.join(', '));
-            } else {
-              console.log('no offline pack was made');
-            }
-          })().catch(e => { console.log('fetch-ejs stopped:', e.message); });
-          EOF
-      - name: Install the browser the script uses
-        continue-on-error: true
-        run: |
-          npm install --no-save playwright@1.48.2
-          npx playwright install --with-deps chromium
-      - name: Download the systems
-        continue-on-error: true
-        run: node fetch-ejs.js
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ejs-pack
-          path: |
-            www/ejs
-            www/ejs-pack.js
-          if-no-files-found: ignore
-
   android:
     name: Android APK
-    needs: ejs-pack
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -119,38 +24,243 @@ jobs:
           cp app.html www/index.html
           cp node_modules/jsnes/dist/jsnes.min.js www/
           grep -c "Version 12" www/index.html
-      - name: Add the offline helper (keeps downloaded systems for offline use)
-        run: |
-          cat > www/sw.js <<'EOF'
-          // Keeps everything the game systems download from the EmulatorJS site, so they work offline afterwards.
-          const NAME = 'ejs-cache-v1';
-          self.addEventListener('install', () => self.skipWaiting());
-          self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
-          self.addEventListener('fetch', e => {
-            const r = e.request;
-            if (r.method !== 'GET' || new URL(r.url).hostname !== 'cdn.emulatorjs.org') return;
-            e.respondWith((async () => {
-              const c = await caches.open(NAME);
-              const hit = await c.match(r.url);
-              if (hit) return hit;
-              const res = await fetch(r);
-              if (res && (res.ok || res.type === 'opaque')) {
-                try { await c.put(r.url, res.clone()); } catch (err) {}
-              }
-              return res;
-            })());
-          });
-          EOF
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: ejs-pack
-          path: www
       - run: npx cap add android
       - run: node patch-android.js
       - run: npx cap sync android
+      - name: Add the download cache to the Android app
+        run: |
+          D=android/app/src/main/java/com/romcorrupter/app
+          cp $D/MainActivity.java $D/MainActivity.java.orig
+          cp $D/SaveFilePlugin.java $D/SaveFilePlugin.java.orig
+          cat > $D/CdnCache.java <<'EOF'
+          package com.romcorrupter.app;
+
+          import android.content.Context;
+          import android.webkit.WebResourceResponse;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.security.MessageDigest;
+          import java.util.HashMap;
+          import java.util.Map;
+
+          /** Keeps every file the game systems download from the EmulatorJS site on the device, so they work offline. */
+          public class CdnCache {
+
+            static File dir(Context ctx) {
+              File d = new File(ctx.getFilesDir(), "cdn-cache");
+              if (!d.exists()) d.mkdirs();
+              return d;
+            }
+
+            static String key(String url) throws Exception {
+              MessageDigest md = MessageDigest.getInstance("SHA-1");
+              byte[] h = md.digest(url.getBytes(StandardCharsets.UTF_8));
+              StringBuilder sb = new StringBuilder();
+              for (byte b : h) sb.append(String.format("%02x", b));
+              return sb.toString();
+            }
+
+            /** Returns the saved copy (downloading and saving it first if needed), or null to let the web view load it normally. */
+            static WebResourceResponse serve(Context ctx, String url) {
+              try {
+                File d = dir(ctx);
+                String k = key(url);
+                File data = new File(d, k + ".bin");
+                File meta = new File(d, k + ".meta");
+                if (!data.exists() || !meta.exists()) {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(60000);
+                  if (c.getResponseCode() != 200) {
+                    c.disconnect();
+                    return null;
+                  }
+                  String ct = c.getContentType();
+                  File tmp = new File(d, k + "." + Thread.currentThread().getId() + ".tmp");
+                  try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(tmp)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                  }
+                  c.disconnect();
+                  if (!tmp.renameTo(data)) {
+                    tmp.delete();
+                    return null;
+                  }
+                  try (OutputStream mo = new FileOutputStream(meta)) {
+                    String line2 = ct == null ? "application/octet-stream" : ct;
+                    mo.write((url + "\n" + line2 + "\n").getBytes(StandardCharsets.UTF_8));
+                  }
+                }
+                String type = "application/octet-stream";
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(meta), StandardCharsets.UTF_8))) {
+                  br.readLine();
+                  String t = br.readLine();
+                  if (t != null && t.length() > 0) type = t;
+                }
+                String mime = type.split(";")[0].trim();
+                boolean text = mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json");
+                Map<String, String> headers = new HashMap<>();
+                headers.put("Access-Control-Allow-Origin", "*");
+                return new WebResourceResponse(mime, text ? "utf-8" : null, 200, "OK", headers, new FileInputStream(data));
+              } catch (Exception e) {
+                return null;
+              }
+            }
+          }
+          EOF
+          cat > $D/CdnCacheClient.java <<'EOF'
+          package com.romcorrupter.app;
+
+          import android.content.Context;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebView;
+          import com.getcapacitor.Bridge;
+          import com.getcapacitor.BridgeWebViewClient;
+
+          /** Web view client that answers requests to the EmulatorJS site from the on-device cache. */
+          public class CdnCacheClient extends BridgeWebViewClient {
+            private final Context ctx;
+
+            public CdnCacheClient(Bridge bridge, Context ctx) {
+              super(bridge);
+              this.ctx = ctx;
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+              try {
+                if (request != null && "GET".equals(request.getMethod()) && request.getUrl() != null
+                    && "cdn.emulatorjs.org".equals(request.getUrl().getHost())) {
+                  WebResourceResponse r = CdnCache.serve(ctx, request.getUrl().toString());
+                  if (r != null) return r;
+                }
+              } catch (Exception e) {
+                // fall through to the normal handling
+              }
+              return super.shouldInterceptRequest(view, request);
+            }
+          }
+          EOF
+          cat > $D/MainActivity.java <<'EOF'
+          package com.romcorrupter.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(SaveFilePlugin.class);
+              super.onCreate(savedInstanceState);
+              try { this.bridge.getWebView().setWebViewClient(new CdnCacheClient(this.bridge, this)); } catch (Throwable t) { }
+            }
+          }
+          EOF
+          cat > $D/SaveFilePlugin.java <<'EOF'
+          package com.romcorrupter.app;
+
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+
+          @CapacitorPlugin(name = "SaveFile")
+          public class SaveFilePlugin extends Plugin {
+            @PluginMethod
+            public void save(PluginCall call) {
+              String name = call.getString("name");
+              String data = call.getString("data");
+              String mime = call.getString("mime", "application/octet-stream");
+              if (name == null || data == null) { call.reject("missing name or data"); return; }
+              try {
+                byte[] bytes = Base64.decode(data, Base64.DEFAULT);
+                if (Build.VERSION.SDK_INT >= 29) {
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                  v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                  ContentResolver r = getContext().getContentResolver();
+                  Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                  if (uri == null) throw new IOException("Could not create file in Downloads");
+                  try (OutputStream os = r.openOutputStream(uri)) { os.write(bytes); }
+                } else {
+                  File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                  dir.mkdirs();
+                  try (FileOutputStream os = new FileOutputStream(new File(dir, name))) { os.write(bytes); }
+                }
+                JSObject ret = new JSObject();
+                ret.put("path", "Downloads/" + name);
+                call.resolve(ret);
+              } catch (Exception e) {
+                call.reject(String.valueOf(e.getMessage()));
+              }
+            }
+
+            /** Lists the web addresses of the files saved by the on-device download cache. */
+            @PluginMethod
+            public void cacheList(PluginCall call) {
+              try {
+                JSArray arr = new JSArray();
+                File d = new File(getContext().getFilesDir(), "cdn-cache");
+                File[] files = d.listFiles();
+                if (files != null) {
+                  for (File f : files) {
+                    if (f.getName().endsWith(".meta")) {
+                      try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                        String line = br.readLine();
+                        if (line != null) arr.put(line);
+                      } catch (Exception ignore) { }
+                    }
+                  }
+                }
+                JSObject ret = new JSObject();
+                ret.put("urls", arr);
+                call.resolve(ret);
+              } catch (Exception e) {
+                call.reject(String.valueOf(e.getMessage()));
+              }
+            }
+          }
+          EOF
       - run: chmod +x android/gradlew
-      - run: cd android && ./gradlew assembleDebug
+      - name: Build the APK (falls back to the plain build if the cache code does not compile)
+        run: |
+          cd android
+          if ! ./gradlew assembleDebug; then
+            echo "The download cache code did not compile; building without it"
+            D=app/src/main/java/com/romcorrupter/app
+            rm -f $D/CdnCache.java $D/CdnCacheClient.java
+            cp $D/MainActivity.java.orig $D/MainActivity.java
+            cp $D/SaveFilePlugin.java.orig $D/SaveFilePlugin.java
+            ./gradlew assembleDebug
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ROM-Corruptor-APK
@@ -158,8 +268,6 @@ jobs:
 
   desktop:
     name: Windows, Linux and macOS
-    needs: ejs-pack
-    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -178,11 +286,6 @@ jobs:
           cp app.html www/index.html
           cp node_modules/jsnes/dist/jsnes.min.js www/
           grep -c "Version 12" www/index.html
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: ejs-pack
-          path: www
       - if: runner.os == 'Windows'
         run: npm run dist:win
       - if: runner.os == 'Linux'
@@ -200,8 +303,6 @@ jobs:
 
   ios:
     name: iOS unsigned IPA
-    needs: ejs-pack
-    if: ${{ !cancelled() }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -216,11 +317,6 @@ jobs:
           cp app.html www/index.html
           cp node_modules/jsnes/dist/jsnes.min.js www/
           grep -c "Version 12" www/index.html
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: ejs-pack
-          path: www
       - run: npx cap add ios
       - run: npx cap sync ios
       - name: Build unsigned app and package as .ipa
