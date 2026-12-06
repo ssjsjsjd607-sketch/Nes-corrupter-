@@ -123,6 +123,7 @@ details[open]>summary::after{transform:rotate(90deg)}
 .sys button{display:flex;flex-direction:column;align-items:center;gap:1px;padding:12px 4px;border-radius:18px;background:var(--s2);border:1px solid var(--bd)}
 .sys i{font-style:normal;font-size:1.5rem;line-height:1.2}
 .sys b{font-size:.8rem}
+.sys button[data-s=any]{grid-column:1/-1;flex-direction:row;justify-content:center;gap:8px}
 .sys small{font-size:.66rem;color:var(--mut);min-height:1em}
 .sys button.on{border-color:rgba(var(--ac-rgb),.7);box-shadow:0 0 0 3px rgba(var(--ac-rgb),.16)}
 #pl[data-m=snes] .nes-only,#pl[data-m=nes] .ejs-only{display:none}
@@ -150,7 +151,7 @@ details[open]>summary::after{transform:rotate(90deg)}
 <main>
 <header class="bar"><div class="logo">👾</div><div><h1>ROM Corrupter</h1><div class="sub">Glitch it. Play it. Save it.</div></div></header>
 <p class="s">Scramble a retro game, then play it. NES works offline; other systems need internet the first time. Use games you own.</p>
-<div class="chips"><span>NES</span><span>SNES</span><span>Genesis / Mega Drive</span><span>PlayStation 1 (PS1)</span><span>Nintendo 64</span><span>Game Boy</span><span>GBA</span><span>DS</span></div>
+<div class="chips"><span>NES</span><span>SNES</span><span>Genesis / Mega Drive</span><span>Master System</span><span>PlayStation 1 (PS1)</span><span>Nintendo 64</span><span>Game Boy</span><span>GBA</span><span>DS</span></div>
 
 <div class="c">
 <h2><b class="nb">1</b>Choose a system</h2>
@@ -158,6 +159,7 @@ details[open]>summary::after{transform:rotate(90deg)}
 <button type="button" data-s="nes" data-c="nes" data-a=".nes"><i>🎮</i><b>NES</b><small></small></button>
 <button type="button" data-s="snes" data-c="snes" data-a=".sfc,.smc,.swc,.fig"><i>🕹️</i><b>SNES</b><small></small></button>
 <button type="button" data-s="genesis" data-c="segaMD" data-a=".md,.gen,.smd,.bin"><i>🌀</i><b>Genesis</b><small></small></button>
+<button type="button" data-s="sms" data-c="segaMS" data-a=".sms"><i>🔴</i><b>Master System</b><small></small></button>
 <button type="button" data-s="n64" data-c="n64" data-a=".z64,.n64,.v64"><i>🔺</i><b>Nintendo 64</b><small></small></button>
 <button type="button" data-s="ps1" data-c="psx" data-a=".iso,.chd,.pbp,.img,.bin"><i>💿</i><b>PlayStation 1</b><small></small></button>
 <button type="button" data-s="gb" data-c="gb" data-a=".gb,.gbc"><i>🟩</i><b>Game Boy</b><small></small></button>
@@ -303,9 +305,9 @@ let rom=null,info=null,out=null,name='rom.bin';
 const SYS={nes:['NES','nes'],sfc:['SNES','snes'],smc:['SNES','snes'],swc:['SNES','snes'],fig:['SNES','snes'],
   z64:['Nintendo 64','n64'],n64:['Nintendo 64','n64'],v64:['Nintendo 64','n64'],
   gb:['Game Boy','gb'],gbc:['Game Boy Color','gb'],gba:['Game Boy Advance','gba'],nds:['Nintendo DS','nds'],
-  md:['Genesis / Mega Drive','segaMD'],gen:['Genesis / Mega Drive','segaMD'],smd:['Genesis / Mega Drive','segaMD'],
+  md:['Genesis / Mega Drive','segaMD'],gen:['Genesis / Mega Drive','segaMD'],smd:['Genesis / Mega Drive','segaMD'],sms:['Sega Master System','segaMS'],
   iso:['PlayStation 1 (PS1)','psx'],img:['PlayStation 1 (PS1)','psx'],pbp:['PlayStation 1 (PS1)','psx'],chd:['PlayStation 1 (PS1)','psx']};
-const SKIP={n64:0x1000,gb:0x150,gba:0xC0,nds:0x4000,segaMD:0x200,psx:0x10000};
+const SKIP={n64:0x1000,gb:0x150,gba:0xC0,nds:0x4000,segaMD:0x200,segaMS:0,psx:0x10000};
 function detect(b,fn){
   const ext=fn.split('.').pop().toLowerCase();
   if(b[0]==0x4E&&b[1]==0x45&&b[2]==0x53&&b[3]==0x1A){
@@ -321,8 +323,8 @@ function detect(b,fn){
   if(!k&&(c512||b.length%32768==0))k=['SNES','snes'];
   if(!k)return{sys:'Unknown format (corruption only, no playing)',hdr:0,regions:[['Whole file',0,b.length]],core:null,ext};
   const core=k[1];
-  const hdr=Math.min(core=='snes'?(c512?512:0):(SKIP[core]||0),b.length>>1);
-  return{sys:k[0]+(core=='snes'&&hdr?' (512-byte copier header)':''),hdr,regions:[['Whole file'+(hdr?' (skip header)':''),hdr,b.length-hdr]],core,ext};
+  const hdr=Math.min((core=='snes'||core=='segaMS')?(c512?512:0):(SKIP[core]||0),b.length>>1);
+  return{sys:k[0]+(hdr==512&&(core=='snes'||core=='segaMS')?' (512-byte copier header)':''),hdr,regions:[['Whole file'+(hdr?' (skip header)':''),hdr,b.length-hdr]],core,ext};
 }
 
 function rng(s){
@@ -685,7 +687,7 @@ document.querySelectorAll('#pre button').forEach(b=>b.addEventListener('click',(
 $('hdrc').addEventListener('change',()=>{leaveNormal('hdrc');mark();run()});
 const TU=[
 ['👾','Welcome','This app scrambles the code of an NES or SNES game to make wild glitches, then lets you play the result. Made by Claude, an AI assistant from Anthropic.'],
-['📂','1. Choose a game','Tap the file picker and choose a game file (NES, SNES, Genesis / Mega Drive, PS1, N64, Game Boy, GBA or DS). Use games you own. Nothing leaves your device.'],
+['📂','1. Choose a game','Tap the file picker and choose a game file (NES, SNES, Genesis / Mega Drive, Master System, PS1, N64, Game Boy, GBA or DS). Use games you own. Nothing leaves your device.'],
 ['🎲','2. Glitch it','Pick Mild, Medium or Wild, then tap New glitch for a different result each time. Many results won’t start. That’s normal: roll again, or go milder.'],
 ['🎮','3. Play','Tap Play. Use the on-screen buttons, or pair a Bluetooth controller in your device’s Bluetooth settings and press any button on it.'],
 ['💾','4. Keep the good ones','Found a great glitch? Tap Save to keep the file, or Share to send it to another emulator app.']];
@@ -1017,7 +1019,7 @@ $('srb').addEventListener('click',()=>{
 });
 
 /* ---- system picker ---- */
-const CNAMES={snes:['snes9x'],segaMD:['genesis_plus_gx','picodrive'],n64:['mupen64plus'],psx:['pcsx_rearmed','swanstation','beetle_psx'],gb:['gambatte','mgba'],gba:['mgba'],nds:['melonds','desmume']};
+const CNAMES={snes:['snes9x'],segaMD:['genesis_plus_gx','picodrive'],segaMS:['genesis_plus_gx','smsplus','picodrive'],n64:['mupen64plus'],psx:['pcsx_rearmed','swanstation','beetle_psx'],gb:['gambatte','mgba'],gba:['mgba'],nds:['melonds','desmume']};
 const isApp=()=>{const C=window.Capacitor;return !!(C&&C.isNativePlatform&&C.isNativePlatform()&&C.Plugins&&C.Plugins.SaveFile)};
 async function nativeList(){const r=await window.Capacitor.Plugins.SaveFile.cacheList();return(r&&r.urls)||[]}
 async function cachedUrls(){
@@ -1047,7 +1049,7 @@ document.querySelectorAll('#sysg button').forEach(b=>b.addEventListener('click',
 sysLabels();
 
 /* ---- install all systems on this device (a service worker keeps the downloads) ---- */
-const CORELIST=[['snes','sfc'],['segaMD','md'],['n64','z64'],['psx','iso'],['gb','gb'],['gba','gba'],['nds','nds']];
+const CORELIST=[['snes','sfc'],['segaMD','md'],['segaMS','sms'],['n64','z64'],['psx','iso'],['gb','gb'],['gba','gba'],['nds','nds']];
 let installing=false,PRIME_SETTLE=4000,PRIME_TICK=2000;
 function primeCore(core,ext,onTick,needSW){
   return new Promise(res=>{
