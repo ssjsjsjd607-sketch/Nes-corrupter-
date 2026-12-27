@@ -1,4 +1,4 @@
-name: Build all
+name: Native app
 
 on:
   push:
@@ -6,329 +6,41 @@ on:
   workflow_dispatch:
 
 jobs:
-  android:
-    name: Android APK
+  native:
+    name: Native Android app
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '20' }
       - uses: actions/setup-java@v4
         with: { distribution: 'temurin', java-version: '17' }
-      - run: npm install
-      - run: npm install jsnes@1.2.1 --no-save
-      - name: Put the app page in place
-        shell: bash
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Unpack the native app
         run: |
-          mkdir -p www
-          cp app.html www/index.html
-          cp node_modules/jsnes/dist/jsnes.min.js www/
-          grep -c "Version 12" www/index.html
-      - run: npx cap add android
-      - run: node patch-android.js
-      - run: npx cap sync android
-      - name: Add the download cache to the Android app
+          rm -rf nativeapp
+          mkdir nativeapp
+          unzip -q native.zip -d nativeapp
+      - name: Download the emulator cores
         run: |
-          D=android/app/src/main/java/com/romcorrupter/app
-          cp $D/MainActivity.java $D/MainActivity.java.orig
-          cp $D/SaveFilePlugin.java $D/SaveFilePlugin.java.orig
-          cat > $D/CdnCache.java <<'EOF'
-          package com.romcorrupter.app;
-
-          import android.content.Context;
-          import android.webkit.WebResourceResponse;
-          import java.io.BufferedReader;
-          import java.io.File;
-          import java.io.FileInputStream;
-          import java.io.FileOutputStream;
-          import java.io.InputStream;
-          import java.io.InputStreamReader;
-          import java.io.OutputStream;
-          import java.net.HttpURLConnection;
-          import java.net.URL;
-          import java.nio.charset.StandardCharsets;
-          import java.security.MessageDigest;
-          import java.util.HashMap;
-          import java.util.Map;
-
-          /** Keeps every file the game systems download from the EmulatorJS site on the device, so they work offline. */
-          public class CdnCache {
-
-            static File dir(Context ctx) {
-              File d = new File(ctx.getFilesDir(), "cdn-cache");
-              if (!d.exists()) d.mkdirs();
-              return d;
-            }
-
-            static String key(String url) throws Exception {
-              MessageDigest md = MessageDigest.getInstance("SHA-1");
-              byte[] h = md.digest(url.getBytes(StandardCharsets.UTF_8));
-              StringBuilder sb = new StringBuilder();
-              for (byte b : h) sb.append(String.format("%02x", b));
-              return sb.toString();
-            }
-
-            /** Returns the saved copy (downloading and saving it first if needed), or null to let the web view load it normally. */
-            static WebResourceResponse serve(Context ctx, String url) {
-              try {
-                File d = dir(ctx);
-                String k = key(url);
-                File data = new File(d, k + ".bin");
-                File meta = new File(d, k + ".meta");
-                if (!data.exists() || !meta.exists()) {
-                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-                  c.setConnectTimeout(15000);
-                  c.setReadTimeout(60000);
-                  if (c.getResponseCode() != 200) {
-                    c.disconnect();
-                    return null;
-                  }
-                  String ct = c.getContentType();
-                  File tmp = new File(d, k + "." + Thread.currentThread().getId() + ".tmp");
-                  try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(tmp)) {
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                  }
-                  c.disconnect();
-                  if (!tmp.renameTo(data)) {
-                    tmp.delete();
-                    return null;
-                  }
-                  try (OutputStream mo = new FileOutputStream(meta)) {
-                    String line2 = ct == null ? "application/octet-stream" : ct;
-                    mo.write((url + "\n" + line2 + "\n").getBytes(StandardCharsets.UTF_8));
-                  }
-                }
-                String type = "application/octet-stream";
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(meta), StandardCharsets.UTF_8))) {
-                  br.readLine();
-                  String t = br.readLine();
-                  if (t != null && t.length() > 0) type = t;
-                }
-                String mime = type.split(";")[0].trim();
-                boolean text = mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json");
-                Map<String, String> headers = new HashMap<>();
-                headers.put("Access-Control-Allow-Origin", "*");
-                return new WebResourceResponse(mime, text ? "utf-8" : null, 200, "OK", headers, new FileInputStream(data));
-              } catch (Exception e) {
-                return null;
-              }
-            }
-          }
-          EOF
-          cat > $D/CdnCacheClient.java <<'EOF'
-          package com.romcorrupter.app;
-
-          import android.content.Context;
-          import android.webkit.WebResourceRequest;
-          import android.webkit.WebResourceResponse;
-          import android.webkit.WebView;
-          import com.getcapacitor.Bridge;
-          import com.getcapacitor.BridgeWebViewClient;
-
-          /** Web view client that answers requests to the EmulatorJS site from the on-device cache. */
-          public class CdnCacheClient extends BridgeWebViewClient {
-            private final Context ctx;
-
-            public CdnCacheClient(Bridge bridge, Context ctx) {
-              super(bridge);
-              this.ctx = ctx;
-            }
-
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-              try {
-                if (request != null && "GET".equals(request.getMethod()) && request.getUrl() != null
-                    && "cdn.emulatorjs.org".equals(request.getUrl().getHost())) {
-                  WebResourceResponse r = CdnCache.serve(ctx, request.getUrl().toString());
-                  if (r != null) return r;
-                }
-              } catch (Exception e) {
-                // fall through to the normal handling
-              }
-              return super.shouldInterceptRequest(view, request);
-            }
-          }
-          EOF
-          cat > $D/MainActivity.java <<'EOF'
-          package com.romcorrupter.app;
-
-          import android.os.Bundle;
-          import com.getcapacitor.BridgeActivity;
-
-          public class MainActivity extends BridgeActivity {
-            @Override
-            public void onCreate(Bundle savedInstanceState) {
-              registerPlugin(SaveFilePlugin.class);
-              super.onCreate(savedInstanceState);
-              try { this.bridge.getWebView().setWebViewClient(new CdnCacheClient(this.bridge, this)); } catch (Throwable t) { }
-            }
-          }
-          EOF
-          cat > $D/SaveFilePlugin.java <<'EOF'
-          package com.romcorrupter.app;
-
-          import android.content.ContentResolver;
-          import android.content.ContentValues;
-          import android.net.Uri;
-          import android.os.Build;
-          import android.os.Environment;
-          import android.provider.MediaStore;
-          import android.util.Base64;
-          import com.getcapacitor.JSArray;
-          import com.getcapacitor.JSObject;
-          import com.getcapacitor.Plugin;
-          import com.getcapacitor.PluginCall;
-          import com.getcapacitor.PluginMethod;
-          import com.getcapacitor.annotation.CapacitorPlugin;
-          import java.io.BufferedReader;
-          import java.io.File;
-          import java.io.FileInputStream;
-          import java.io.FileOutputStream;
-          import java.io.IOException;
-          import java.io.InputStreamReader;
-          import java.io.OutputStream;
-          import java.nio.charset.StandardCharsets;
-
-          @CapacitorPlugin(name = "SaveFile")
-          public class SaveFilePlugin extends Plugin {
-            @PluginMethod
-            public void save(PluginCall call) {
-              String name = call.getString("name");
-              String data = call.getString("data");
-              String mime = call.getString("mime", "application/octet-stream");
-              if (name == null || data == null) { call.reject("missing name or data"); return; }
-              try {
-                byte[] bytes = Base64.decode(data, Base64.DEFAULT);
-                if (Build.VERSION.SDK_INT >= 29) {
-                  ContentValues v = new ContentValues();
-                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                  v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                  ContentResolver r = getContext().getContentResolver();
-                  Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                  if (uri == null) throw new IOException("Could not create file in Downloads");
-                  try (OutputStream os = r.openOutputStream(uri)) { os.write(bytes); }
-                } else {
-                  File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                  dir.mkdirs();
-                  try (FileOutputStream os = new FileOutputStream(new File(dir, name))) { os.write(bytes); }
-                }
-                JSObject ret = new JSObject();
-                ret.put("path", "Downloads/" + name);
-                call.resolve(ret);
-              } catch (Exception e) {
-                call.reject(String.valueOf(e.getMessage()));
-              }
-            }
-
-            /** Lists the web addresses of the files saved by the on-device download cache. */
-            @PluginMethod
-            public void cacheList(PluginCall call) {
-              try {
-                JSArray arr = new JSArray();
-                File d = new File(getContext().getFilesDir(), "cdn-cache");
-                File[] files = d.listFiles();
-                if (files != null) {
-                  for (File f : files) {
-                    if (f.getName().endsWith(".meta")) {
-                      try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
-                        String line = br.readLine();
-                        if (line != null) arr.put(line);
-                      } catch (Exception ignore) { }
-                    }
-                  }
-                }
-                JSObject ret = new JSObject();
-                ret.put("urls", arr);
-                call.resolve(ret);
-              } catch (Exception e) {
-                call.reject(String.valueOf(e.getMessage()));
-              }
-            }
-          }
-          EOF
-      - run: chmod +x android/gradlew
-      - name: Build the APK (falls back to the plain build if the cache code does not compile)
+          base=https://buildbot.libretro.com/nightly/android/latest
+          for abi in arm64-v8a armeabi-v7a; do
+            dir=nativeapp/app/src/main/jniLibs/$abi
+            mkdir -p $dir
+            for core in fceumm snes9x genesis_plus_gx gambatte mgba pcsx_rearmed; do
+              echo "== $core ($abi)"
+              curl -fsSL --retry 3 -o core.zip "$base/$abi/${core}_libretro_android.so.zip"
+              rm -rf coretmp
+              unzip -oq core.zip -d coretmp
+              mv coretmp/${core}_libretro_android.so $dir/lib${core}_libretro_android.so
+            done
+          done
+          ls -lR nativeapp/app/src/main/jniLibs
+      - name: Build the APK
         run: |
-          cd android
-          if ! ./gradlew assembleDebug; then
-            echo "The download cache code did not compile; building without it"
-            D=app/src/main/java/com/romcorrupter/app
-            rm -f $D/CdnCache.java $D/CdnCacheClient.java
-            cp $D/MainActivity.java.orig $D/MainActivity.java
-            cp $D/SaveFilePlugin.java.orig $D/SaveFilePlugin.java
-            ./gradlew assembleDebug
-          fi
+          cd nativeapp
+          gradle --no-daemon assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: ROM-Corruptor-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-
-  desktop:
-    name: Windows, Linux and macOS
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '20' }
-      - run: npm install
-      - run: npm install jsnes@1.2.1 --no-save
-      - name: Put the app page in place
-        shell: bash
-        run: |
-          mkdir -p www
-          cp app.html www/index.html
-          cp node_modules/jsnes/dist/jsnes.min.js www/
-          grep -c "Version 12" www/index.html
-      - if: runner.os == 'Windows'
-        run: npm run dist:win
-      - if: runner.os == 'Linux'
-        run: npm run dist:linux
-      - if: runner.os == 'macOS'
-        run: npm run dist:mac
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ runner.os }}
-          path: |
-            dist/*.exe
-            dist/*.deb
-            dist/*.AppImage
-            dist/*.dmg
-
-  ios:
-    name: iOS unsigned IPA
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '20' }
-      - run: npm install
-      - run: npm install jsnes@1.2.1 --no-save
-      - name: Put the app page in place
-        shell: bash
-        run: |
-          mkdir -p www
-          cp app.html www/index.html
-          cp node_modules/jsnes/dist/jsnes.min.js www/
-          grep -c "Version 12" www/index.html
-      - run: npx cap add ios
-      - run: npx cap sync ios
-      - name: Build unsigned app and package as .ipa
-        working-directory: ios/App
-        run: |
-          xcodebuild -workspace App.xcworkspace -scheme App -configuration Release \
-            -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/App.app Payload/
-          zip -qr ROMCorrupter-unsigned.ipa Payload
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ios-ipa-unsigned
-          path: ios/App/ROMCorrupter-unsigned.ipa
+          name: ROM-Corruptor-Native-APK
+          path: nativeapp/app/build/outputs/apk/debug/app-debug.apk
